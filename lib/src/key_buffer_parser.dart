@@ -1,6 +1,19 @@
 import 'dart:convert';
 import 'msg.dart';
 
+/// Repairs Windows-console code-page mojibake in decoded rune text, set by
+/// `enableWindowsVtInput` when the console's ANSI code page is not UTF-8
+/// (a legacy RU-locale console hands the ANSI BYTE of the character over as
+/// if it were a code point: 'п' arrives as 'ï'). Null everywhere else —
+/// text passes through untouched. The hook keeps this file free of
+/// `dart:ffi` imports (the tables live in `windows_terminal.dart`).
+String Function(String text)? consoleTextRepair;
+
+String _repair(String text) {
+  final repair = consoleTextRepair;
+  return repair == null ? text : repair(text);
+}
+
 /// Parses [TeaKey]s from a byte buffer, covering the control-character and
 /// simple-escape-sequence subset of terminal input that isn't claimed by the
 /// CSI/OSC/DCS decoder in [TerminalInputDecoder].
@@ -108,6 +121,27 @@ TeaKey? parseKeyFromBuffer(List<int> buffer) {
       buffer.removeRange(0, 2);
       return const TeaKey(code: KeyCode.backspace, modifiers: {KeyMod.alt});
     }
+    // Alt+Enter: ESC CR (terminals without kitty/modifyOtherKeys support,
+    // e.g. Warp's legacy TUI passthrough) and ESC LF — the same wire after
+    // a kernel line discipline with ICRNL still on translated the CR before
+    // the app read it (fa issue #77; the fallback for hosts that reset
+    // termios under us or where stty is unavailable). Neither byte pair has
+    // any other standard meaning.
+    if (b1 == 0x0d || b1 == 0x0a) {
+      buffer.removeRange(0, 2);
+      return const TeaKey(code: KeyCode.enter, modifiers: {KeyMod.alt});
+    }
+    // Double Escape: two presses landing in one read chunk used to fall
+    // into the `unknown` fallthrough below and BOTH presses were swallowed
+    // — during a streaming run the abort Esc never fired and the TUI looked
+    // frozen (fa issue #46). ESC ESC is not any terminal's sequence for
+    // anything else: consume only the FIRST byte and emit the Escape key;
+    // the remaining byte parses as a lone ESC on the next pass, delivered
+    // by the Program's lone-escape timer.
+    if (b1 == 0x1b) {
+      buffer.removeAt(0);
+      return const TeaKey(code: KeyCode.escape);
+    }
 
     buffer.removeRange(0, 2);
     return const TeaKey(code: KeyCode.unknown);
@@ -127,26 +161,66 @@ TeaKey? parseKeyFromBuffer(List<int> buffer) {
 
   // Multi-byte UTF-8 or Printable ASCII
   // Try to decode as much as possible from the start of the buffer.
-  for (var len = 4; len >= 1; len--) {
-    if (buffer.length >= len) {
-      try {
-        final decoded = utf8.decode(buffer.sublist(0, len));
-        buffer.removeRange(0, len);
-        return TeaKey(code: KeyCode.rune, text: decoded);
-      } catch (_) {
-        // Continue trying shorter lengths or wait for more bytes
-      }
+  // Cap the run at the first CONTROL byte: a burst read delivering
+  // "text\r" (or "text\n") in one chunk must not swallow the Enter into
+  // the text run — the control byte belongs to the next key.
+  var maxRun = 0;
+  while (maxRun < buffer.length && maxRun < 4) {
+    final b = buffer[maxRun];
+    if (b < 0x20 || b == 0x7f) break;
+    maxRun++;
+  }
+  for (var len = maxRun; len >= 1; len--) {
+    try {
+      final decoded = utf8.decode(buffer.sublist(0, len));
+      buffer.removeRange(0, len);
+      return TeaKey(code: KeyCode.rune, text: _repair(decoded));
+    } catch (_) {
+      // Continue trying shorter lengths or wait for more bytes
     }
   }
 
-  // If we're here, it might be a partial UTF-8 sequence or invalid.
-  // UTF-8 lead bytes: 110xxxxx (2 bytes), 1110xxxx (3 bytes), 11110xxx (4 bytes).
-  if (b0 & 0x80 == 0) {
-    // Should have been handled by utf8.decode(len=1) but for safety:
+  // If we're here, it could be a PARTIAL UTF-8 sequence or something that can
+  // never decode. The second case is not hypothetical: a Windows console in a
+  // legacy OEM code page delivers a Cyrillic keystroke as ONE byte (0xEF for
+  // 'п'), which looks like a 3-byte UTF-8 lead but is never followed by
+  // continuations. Waiting for them wedged the WHOLE input stream — the buffer
+  // only grew and no key was ever emitted again, so the user could not type
+  // Russian at all (fa issue #1973 follow-up). Wait only while the head can
+  // still complete.
+  final expected = _utf8SequenceLength(b0);
+  if (expected == 0) {
+    // Not a UTF-8 lead byte: a bare continuation byte or 0xF8+. Junk — drop it.
     buffer.removeAt(0);
-    return TeaKey(code: KeyCode.rune, text: String.fromCharCode(b0));
+    return const TeaKey(code: KeyCode.unknown);
   }
+  final lookahead = expected < buffer.length ? expected : buffer.length;
+  var malformed = false;
+  for (var i = 1; i < lookahead; i++) {
+    if ((buffer[i] & 0xC0) != 0x80) {
+      malformed = true; // a non-continuation inside the promised window
+      break;
+    }
+  }
+  if (!malformed && buffer.length < expected) {
+    return null; // genuinely partial: the rest of the character is in flight
+  }
+  // The head can never complete here: consume ONE byte so typing recovers
+  // instead of stalling. The byte surfaces as a Latin-1 rune (repaired to
+  // the real character on a legacy-code-page Windows console) rather than
+  // vanishing silently.
+  buffer.removeAt(0);
+  return TeaKey(code: KeyCode.rune, text: _repair(String.fromCharCode(b0)));
+}
 
-  // Wait for more bytes if it looks like a lead byte
-  return null;
+/// How many bytes a UTF-8 sequence starting with [b] occupies (1 for ASCII),
+/// or 0 when [b] cannot start one. The parser uses it to tell a genuinely
+/// partial character (wait for more bytes) from a head that can never decode
+/// (consume it, or the stream stalls — see [parseKeyFromBuffer]).
+int _utf8SequenceLength(int b) {
+  if (b < 0x80) return 1;
+  if ((b & 0xE0) == 0xC0) return 2;
+  if ((b & 0xF0) == 0xE0) return 3;
+  if ((b & 0xF8) == 0xF0) return 4;
+  return 0;
 }

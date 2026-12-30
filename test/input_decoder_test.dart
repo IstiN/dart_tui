@@ -25,6 +25,49 @@ List<Msg> _feedBytewise(TerminalInputDecoder d, List<int> data) {
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 void main() {
+  group('decoder: Windows Cyrillic keystrokes', () {
+    List<String> texts(List<Msg> msgs) => [
+      for (final m in msgs)
+        if (m is KeyPressMsg) m.keyEvent.text,
+    ];
+
+    test('UTF-8 Cyrillic arrives as characters (whole chunk)', () {
+      final decoder = TerminalInputDecoder();
+
+      final msgs = decoder.feed(utf8.encode('привет'));
+
+      expect(texts(msgs).join(), 'привет');
+    });
+
+    test('UTF-8 Cyrillic survives a chunk split mid-character', () {
+      final decoder = TerminalInputDecoder();
+      final bytes = utf8.encode('привет');
+      final out = <String>[];
+      for (var i = 0; i < bytes.length; i += 2) {
+        out.addAll(
+          texts(
+            decoder.feed(
+              bytes.sublist(i, i + 2 > bytes.length ? bytes.length : i + 2),
+            ),
+          ),
+        );
+      }
+
+      expect(out.join(), 'привет');
+    });
+
+    test('a legacy code-page byte does not stall the stream', () {
+      // cp1251 'п' (0xEF) followed by an ASCII 'a': the decoder must keep
+      // producing messages — before the parser fix the 0xEF head wedged it
+      // and the 'a' never arrived.
+      final decoder = TerminalInputDecoder();
+
+      final msgs = decoder.feed(<int>[0xEF, 0x61]);
+
+      expect(texts(msgs), contains('a'));
+    });
+  });
+
   // ── Basic ASCII / printable ──────────────────────────────────────────────
 
   group('ASCII printable', () {
@@ -425,6 +468,38 @@ void main() {
       d.feed([0x1b]);
       d.takeLoneEscapeIfStillPending();
       expect(d.takeLoneEscapeIfStillPending(), isEmpty);
+    });
+
+    test('double ESC in one chunk emits one escape, second stays pending', () {
+      // A fast double-press (both bytes in one stdin read) used to decode
+      // as ONE KeyCode.unknown and both presses were lost — the abort Esc
+      // never fired mid-stream (fa issue #46).
+      final d = TerminalInputDecoder();
+      final msgs = d.feed([0x1b, 0x1b]);
+      expect(msgs, hasLength(1));
+      expect((msgs[0] as KeyPressMsg).keyEvent.code, KeyCode.escape);
+      expect(d.hasPendingLoneEscape, isTrue);
+      final second = d.takeLoneEscapeIfStillPending();
+      expect(second, hasLength(1));
+      expect((second[0] as KeyPressMsg).keyEvent.code, KeyCode.escape);
+      expect(d.hasPendingLoneEscape, isFalse);
+    });
+
+    test(
+        'second ESC chunk before the lone-escape timer still yields two '
+        'escapes', () {
+      // Chunk 1 holds a lone ESC; the timer is cancelled when chunk 2
+      // arrives before it fires. The pair must still decode as two
+      // Escape presses (first emitted now, second via the re-armed timer).
+      final d = TerminalInputDecoder();
+      expect(d.feed([0x1b]), isEmpty);
+      final msgs = d.feed([0x1b]);
+      expect(msgs, hasLength(1));
+      expect((msgs[0] as KeyPressMsg).keyEvent.code, KeyCode.escape);
+      expect(d.hasPendingLoneEscape, isTrue);
+      final second = d.takeLoneEscapeIfStillPending();
+      expect(second, hasLength(1));
+      expect((second[0] as KeyPressMsg).keyEvent.code, KeyCode.escape);
     });
   });
 

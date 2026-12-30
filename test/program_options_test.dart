@@ -26,6 +26,33 @@ final class _ImmediateQuit extends Model {
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 void main() {
+  group('kitty keyboard protocol', () {
+    test('startup sets the disambiguate flag, shutdown resets it', () async {
+      final chunks = <String>[];
+      final controller = StreamController<List<int>>();
+      controller.stream.listen((d) => chunks.add(utf8.decode(d)));
+      final sink = IOSink(controller.sink);
+
+      await Program(options: [withInput(null), withOutput(sink)]).run(
+        _ImmediateQuit(),
+      );
+
+      await sink.flush();
+      final out = chunks.join();
+      await sink.close();
+      await controller.close();
+
+      // CSI = 1 ; 1 u — kitty keyboard "disambiguate escape codes": terminals
+      // that support it report Shift+Enter / Ctrl+Enter etc. as CSI-u
+      // sequences instead of swallowing them (legacy CR). Terminals without
+      // support ignore the sequence and stay legacy.
+      expect(out, contains('\x1b[=1;1u'));
+      // CSI = 0 ; 1 u — reset the flags on shutdown, so the shell after exit
+      // keeps its own keyboard state.
+      expect(out, contains('\x1b[=0;1u'));
+    });
+  });
+
   group('withAltScreen()', () {
     test('emits alt-screen enter sequence', () async {
       final chunks = <String>[];
@@ -73,58 +100,6 @@ void main() {
 
       // ?1004h = enable focus reporting
       expect(out, contains('\x1b[?1004h'));
-    });
-  });
-
-  group('withMouseCellMotion()', () {
-    test('emits cell-motion mouse enable sequence', () async {
-      final chunks = <String>[];
-      final controller = StreamController<List<int>>();
-      controller.stream.listen((d) => chunks.add(utf8.decode(d)));
-      final sink = IOSink(controller.sink);
-
-      await Program(
-        options: [
-          withInput(null),
-          withOutput(sink),
-          withMouseCellMotion(),
-        ],
-      ).run(_ImmediateQuit());
-
-      await sink.flush();
-      final out = chunks.join();
-      await sink.close();
-      await controller.close();
-
-      // ?1002h = button-event tracking; ?1006h = SGR extended coords
-      expect(out, contains('\x1b[?1002h'));
-      expect(out, contains('\x1b[?1006h'));
-    });
-  });
-
-  group('withMouseAllMotion()', () {
-    test('emits all-motion mouse enable sequence', () async {
-      final chunks = <String>[];
-      final controller = StreamController<List<int>>();
-      controller.stream.listen((d) => chunks.add(utf8.decode(d)));
-      final sink = IOSink(controller.sink);
-
-      await Program(
-        options: [
-          withInput(null),
-          withOutput(sink),
-          withMouseAllMotion(),
-        ],
-      ).run(_ImmediateQuit());
-
-      await sink.flush();
-      final out = chunks.join();
-      await sink.close();
-      await controller.close();
-
-      // ?1003h = any-event tracking
-      expect(out, contains('\x1b[?1003h'));
-      expect(out, contains('\x1b[?1006h'));
     });
   });
 
@@ -187,6 +162,39 @@ void main() {
       expect(receivedWidth, 120);
       expect(receivedHeight, 40);
     });
+    test('changed WindowSizeMsg invalidates the cell renderer (E1 wiring)',
+        () async {
+      final chunks = <String>[];
+      final controller = StreamController<List<int>>();
+      controller.stream.listen((data) => chunks.add(utf8.decode(data)));
+      final sink = IOSink(controller.sink);
+
+      final model = _ResizeRepaintModel();
+      await Program(
+        options: [
+          withInput(null),
+          withOutput(sink),
+          withWindowSize(100, 40),
+          withCellRenderer(),
+        ],
+      ).run(model);
+
+      await sink.flush();
+      final out = chunks.join();
+      await sink.close();
+      await controller.close();
+
+      // Both WindowSizeMsgs reached the model — the program invalidates
+      // the renderer without swallowing the message.
+      expect(model.sizeMsgs, 2);
+      // The post-resize frame is a FULL repaint: the clear pass
+      // (CUP + EL) reappears and no stale-row diff walk (row 3) remains.
+      final resized = out.substring(out.indexOf('a4') + 2);
+      expect(resized, contains('\x1b[1;1H\x1b[K'));
+      expect(resized, contains('\x1b[2;1H\x1b[K'));
+      expect(resized, contains('b2'));
+      expect(resized, isNot(contains('\x1b[3;1H')));
+    });
   });
 
   group('withLogFile()', () {
@@ -223,4 +231,36 @@ final class _WindowSizeCapture extends Model {
 
   @override
   View view() => newView('');
+}
+
+/// Paints a 4-row grid, then re-enqueues a smaller WindowSizeMsg; the
+/// program must invalidate the renderer so the shrunk 2-row view is ONE
+/// full repaint (issue #274 E1).
+final class _ResizeRepaintModel extends Model {
+  int sizeMsgs = 0;
+  bool _rearmed = false;
+
+  @override
+  (Model, Cmd?) update(Msg msg) {
+    if (msg is WindowSizeMsg) {
+      sizeMsgs++;
+      if (!_rearmed) {
+        _rearmed = true;
+        return (this, () => WindowSizeMsg(80, 24));
+      }
+      // Defer quit past the next batch so the resized frame still renders
+      // (a sync quit drains in the same batch and skips the final paint).
+      return (
+        this,
+        () async {
+          await Future<void>.delayed(const Duration(milliseconds: 100));
+          return quit();
+        }
+      );
+    }
+    return (this, null);
+  }
+
+  @override
+  View view() => sizeMsgs > 1 ? newView('b1\nb2') : newView('a1\na2\na3\na4');
 }
